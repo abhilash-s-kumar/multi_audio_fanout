@@ -99,8 +99,23 @@ receive MAF audio, and provides:
 - each speaker's own volume: for Bluetooth speakers with absolute volume this is the speaker's
   internal volume, so the slider moves when you press the speaker's buttons and the other way round
 - per-output delay in milliseconds
-- Calibrate: measures each speaker's delay with the laptop mic, then evens out their loudness at
-  the mic by turning the louder speakers down (re-checked with short sweeps until within 1 dB)
+- per-speaker 3-band EQ (Low 120 Hz shelf, Mid 1 kHz, High 6 kHz shelf, +/-12 dB), with
+  "Same EQ for all speakers"; a boost lowers that speaker's level first so it never clips
+- Calibrate: measures each speaker's delay with the laptop mic, then matches the other speakers'
+  loudness to the one ticked under **Ref** (its volume is never changed), re-checked with short
+  sweeps until within 1 dB
+- battery level of speakers that report it to Windows, with a tray notice below 15%
+- any playback device works as an output: Bluetooth, the laptop's own speakers, wired or USB
+
+**Settings** (button at the top):
+
+- Start with Windows: MAF opens minimised when you sign in.
+- Auto reconnect: starts playing when your ticked speakers are connected and adds a speaker back
+  when it reconnects. Pressing Stop pauses this until you press Start.
+- Keyboard shortcuts: Ctrl+Alt+P start/stop, Ctrl+Alt+R resync, Ctrl+Alt+M show or minimise MAF.
+
+MAF runs once at a time: opening it again brings the running window forward. It also has a tray
+icon (Open, Start/Stop, Resync, Quit).
 
 For sync correction, delay the devices that are playing early. A device that is
 already trailing cannot be made earlier in software; the other devices must be

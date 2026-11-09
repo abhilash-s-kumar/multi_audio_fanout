@@ -26,6 +26,7 @@ import soundcard as sc
 
 from fanout import BLOCK_FRAMES, SAMPLE_RATE, device_name, normalize_block
 import maf_driver
+import maf_system
 
 
 APP_NAME = "MAF"
@@ -52,6 +53,13 @@ CHANNEL_MODES = ("Stereo", "Left", "Right")
 DEFAULT_CHANNEL_MODE = "Stereo"
 WINDOWS_VOLUME_POLL_MS = 150
 SPEAKER_VOLUME_POLL_MS = 250
+AUTO_RECONNECT_POLL_MS = 4000
+AUTO_START_BACKOFF_SECONDS = 30.0
+BATTERY_POLL_MS = 60000
+LOW_BATTERY_PERCENT = 15
+EQ_MAX_DB = 12.0
+EQ_BANDS = (("Low", "120 Hz"), ("Mid", "1 kHz"), ("High", "6 kHz"))
+FLAT_EQ = (0.0, 0.0, 0.0)
 AUTO_RESET_DRAGGING_REPORTS = 3
 AUTO_RESET_COOLDOWN_SECONDS = 20.0
 RESET_RESTART_DELAY_MS = 700
@@ -115,6 +123,20 @@ def meter_fraction(level: float) -> float:
         return 0.0
     db = 20.0 * np.log10(level)
     return float(min(1.0, max(0.0, (db - METER_FLOOR_DB) / -METER_FLOOR_DB)))
+
+
+def clamp_eq(values) -> tuple[float, float, float]:
+    """Three band gains in dB, each limited to +/- EQ_MAX_DB and rounded to 0.5 dB."""
+    try:
+        bands = [float(value) for value in values][:3]
+    except (TypeError, ValueError):
+        return FLAT_EQ
+    bands += [0.0] * (3 - len(bands))
+    return tuple(round(max(-EQ_MAX_DB, min(EQ_MAX_DB, value)) * 2.0) / 2.0 for value in bands)
+
+
+def eq_summary(eq) -> str:
+    return "flat" if tuple(eq) == FLAT_EQ else " / ".join(f"{value:+g}" for value in eq)
 
 
 def compact_text(value: str, limit: int) -> str:
@@ -188,6 +210,9 @@ class OutputControl:
     # The speaker's own volume; None when Windows does not expose it (then `volume` is shown instead).
     speaker: SpeakerVolume | None = None
     speaker_volume: tk.DoubleVar | None = None
+    eq: tuple[float, float, float] = FLAT_EQ
+    eq_text: tk.StringVar | None = None
+    battery_text: tk.StringVar | None = None
 
 
 @dataclass
@@ -295,6 +320,11 @@ class AudioSettings:
         self.output_delay_ms: dict[str, float] = {}
         self.output_selected: dict[str, bool] = {}
         self.output_channel_mode: dict[str, str] = {}
+        self.output_eq: dict[str, tuple[float, float, float]] = {}
+        self.eq_linked = False
+        self.reference_output = ""  # Speaker whose volume loudness matching keeps.
+        self.auto_reconnect = True
+        self.hotkeys_enabled = True
         self.known_outputs: set[str] = set()
         self._load()
 
@@ -317,6 +347,11 @@ class AudioSettings:
             position = data.get("widget_position")
             if isinstance(position, list) and len(position) == 2:
                 self.widget_position = (int(position[0]), int(position[1]))
+            for key in ("eq_linked", "auto_reconnect", "hotkeys_enabled"):
+                if key in data:
+                    setattr(self, key, bool(data[key]))
+            if isinstance(data.get("reference_output"), str):
+                self.reference_output = data["reference_output"]
             outputs = data.get("outputs", {})
             if not isinstance(outputs, dict):
                 return
@@ -333,6 +368,9 @@ class AudioSettings:
                     self.output_selected[name] = bool(values["selected"])
                 if values.get("channel_mode") in CHANNEL_MODES:
                     self.output_channel_mode[name] = str(values["channel_mode"])
+                eq = values.get("eq")
+                if isinstance(eq, list) and len(eq) == 3:
+                    self.output_eq[name] = clamp_eq(eq)
         except Exception:
             pass
 
@@ -352,12 +390,17 @@ class AudioSettings:
                     "output_name_width": self.output_name_width,
                     "calibration_mic": self.calibration_mic,
                     "widget_position": list(self.widget_position) if self.widget_position else None,
+                    "eq_linked": self.eq_linked,
+                    "reference_output": self.reference_output,
+                    "auto_reconnect": self.auto_reconnect,
+                    "hotkeys_enabled": self.hotkeys_enabled,
                     "outputs": {
                         name: {
                             "volume": self.output_volume.get(name, 1.0),
                             "delay_ms": self.output_delay_ms.get(name, 0.0),
                             "selected": self.output_selected.get(name, False),
                             "channel_mode": self.output_channel_mode.get(name, DEFAULT_CHANNEL_MODE),
+                            "eq": list(self.output_eq.get(name, FLAT_EQ)),
                         }
                         for name in sorted(names)
                     }
@@ -412,6 +455,7 @@ class AudioSettings:
             self.output_delay_ms.pop(name, None)
             self.output_selected.pop(name, None)
             self.output_channel_mode.pop(name, None)
+            self.output_eq.pop(name, None)
             self._save()
 
     def set_sync_enabled(self, value: bool) -> None:
@@ -427,6 +471,18 @@ class AudioSettings:
     def set_output_name_width(self, value: int) -> None:
         with self._lock:
             self.output_name_width = min(MAX_OUTPUT_NAME_WIDTH, max(MIN_OUTPUT_NAME_WIDTH, int(value)))
+            self._save()
+
+    def set_output_eq(self, name: str, eq) -> None:
+        with self._lock:
+            self.known_outputs.add(name)
+            self.output_eq[name] = clamp_eq(eq)
+            self._save()
+
+    def set_option(self, key: str, value) -> None:
+        """eq_linked, reference_output, auto_reconnect or hotkeys_enabled."""
+        with self._lock:
+            setattr(self, key, value)
             self._save()
 
     def set_widget_position(self, x: int, y: int) -> None:
@@ -504,17 +560,25 @@ class SpeakerVolume:
 
 
 class LoudnessMatcher:
-    """Brings every speaker down to the quietest one's loudness at the mic, using the speakers' own volumes.
+    """Brings every speaker to the reference speaker's loudness at the mic, using the speakers' own volumes.
 
-    Speaker volume steps are not exact dB, so each pass measures how far a change actually moved
-    the loudness and corrects with that. Speakers are only turned down, never above where they started.
+    The reference speaker's volume is never touched. Speaker volume steps are not exact dB, so each
+    pass measures how far a change actually moved the loudness and corrects with that. A speaker
+    can go up to its full volume, no further.
     """
 
     TOLERANCE_DB = 1.0
     MAX_PASSES = 3
 
-    def __init__(self, levels: dict[str, float], volume_db: dict[str, float], ranges: dict[str, tuple[float, float]]) -> None:
-        self.reference = min(levels, key=levels.get)
+    def __init__(
+        self,
+        levels: dict[str, float],
+        volume_db: dict[str, float],
+        ranges: dict[str, tuple[float, float]],
+        reference: str | None = None,
+    ) -> None:
+        # Without a chosen reference, match the quietest so nothing has to go up.
+        self.reference = reference if reference in levels else min(levels, key=levels.get)
         self.levels = dict(levels)
         self.start_db = dict(volume_db)
         self.volume_db = dict(volume_db)
@@ -538,9 +602,9 @@ class LoudnessMatcher:
             gap = self.gap(name)
             if name == self.reference or abs(gap) <= self.TOLERANCE_DB:
                 continue
-            low, _high = self.ranges[name]
+            low, high = self.ranges[name]
             target = self.volume_db[name] - (gap / self.slope[name])
-            target = min(self.start_db[name], max(low, target))
+            target = min(high, max(low, target))
             if abs(target - self.volume_db[name]) >= 0.1:
                 changes[name] = target
         if changes:
@@ -882,6 +946,13 @@ class NativeFanoutSession(threading.Thread):
             return
         self._send_control(f"mode {index} {mode.lower()}")
 
+    def set_output_eq(self, name: str, eq) -> None:
+        index = self._control_index.get(name)
+        if index is None:
+            return
+        low, mid, high = clamp_eq(eq)
+        self._send_control(f"eq {index} {low:.1f} {mid:.1f} {high:.1f}")
+
     def set_sync(self, enabled: bool) -> None:
         self._send_control(f"sync {1 if enabled else 0}")
 
@@ -1003,7 +1074,8 @@ class NativeFanoutSession(threading.Thread):
             mode = control.channel_mode.get().lower()
             gain = max(0.0, float(control.volume.get()))
             delay_ms = float(control.delay_ms.get())
-            args.extend(["--out", f"{self._output_selector(control)}|{mode}|{gain:.4f}|{delay_ms:.1f}"])
+            eq = ",".join(f"{value:.1f}" for value in control.eq)
+            args.extend(["--out", f"{self._output_selector(control)}|{mode}|{gain:.4f}|{delay_ms:.1f}|{eq}"])
 
         creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         try:
@@ -1091,6 +1163,22 @@ class MAFApp(tk.Tk):
         self._driver_installing = False
         self._driver_first_check = True
         self.mini_widget: MiniWidget | None = None
+        self.reference_var = tk.StringVar(value=self.settings.reference_output)
+        self.reference_var.trace_add("write", lambda *_args: self.settings.set_option("reference_output", self.reference_var.get()))
+        self.eq_linked = tk.BooleanVar(value=self.settings.eq_linked)
+        self.auto_reconnect = tk.BooleanVar(value=self.settings.auto_reconnect)
+        self.hotkeys_enabled = tk.BooleanVar(value=self.settings.hotkeys_enabled)
+        self.eq_dialog: EqDialog | None = None
+        self.settings_dialog: SettingsDialog | None = None
+        self.battery_levels: dict[str, int] = {}
+        self._battery_busy = False
+        self._low_battery_warned: set[str] = set()
+        self._user_stopped = False
+        self._calibration_busy = False
+        self._last_connected_names: set[str] | None = None
+        self._last_auto_start = 0.0
+        self.tray: maf_system.TrayIcon | None = None
+        self.hotkeys: maf_system.GlobalHotkeys | None = None
 
         self._build_ui()
         self._update_sync_button()
@@ -1099,6 +1187,8 @@ class MAFApp(tk.Tk):
         self.refresh_devices()
         self.after(WINDOWS_VOLUME_POLL_MS, self._poll_windows_volume)
         self.after(SPEAKER_VOLUME_POLL_MS, self._poll_speaker_volumes)
+        self.after(1500, self._poll_auto_reconnect)
+        self.after(2000, self._poll_battery)
         self.after(200, self._poll_status)
         self.after(VISUALIZER_REFRESH_MS, self._draw_visualizer)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -1121,6 +1211,7 @@ class MAFApp(tk.Tk):
         self.source_combo.bind("<<ComboboxSelected>>", lambda _event: self._render_outputs())
         ttk.Button(top, text="Refresh", command=self.refresh_devices).pack(side=tk.LEFT)
         ttk.Button(top, textvariable=self.driver_button_text, command=self.open_driver_dialog).pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Button(top, text="Settings", command=self.open_settings_dialog).pack(side=tk.LEFT, padx=(8, 0))
 
         volume_row = ttk.Frame(outer)
         volume_row.pack(fill=tk.X, pady=(14, 8))
@@ -1204,7 +1295,8 @@ class MAFApp(tk.Tk):
         bottom.pack(fill=tk.X, pady=(12, 0))
         self.start_button = ttk.Button(bottom, text="Start", command=self.start)
         self.start_button.pack(side=tk.LEFT)
-        self.stop_button = ttk.Button(bottom, text="Stop", command=self.stop, state=tk.DISABLED)
+        self.start_button.configure(command=self.user_start)
+        self.stop_button = ttk.Button(bottom, text="Stop", command=self.user_stop, state=tk.DISABLED)
         self.stop_button.pack(side=tk.LEFT, padx=(8, 0))
         self.reset_button = ttk.Button(bottom, text="Reset", command=self.reset, state=tk.DISABLED)
         self.reset_button.pack(side=tk.LEFT, padx=(8, 0))
@@ -1491,7 +1583,10 @@ class MAFApp(tk.Tk):
             pady=(0, 4),
         )
         ttk.Label(self.output_frame, text="Channel").grid(row=0, column=9, sticky="w", padx=(8, 0), pady=(0, 4))
-        ttk.Label(self.output_frame, text="Sync").grid(row=0, column=10, sticky="w", padx=(8, 0), pady=(0, 4))
+        ttk.Label(self.output_frame, text="EQ").grid(row=0, column=10, sticky="w", padx=(8, 0), pady=(0, 4))
+        ttk.Label(self.output_frame, text="Ref").grid(row=0, column=11, sticky="w", padx=(8, 0), pady=(0, 4))
+        ttk.Label(self.output_frame, text="Battery").grid(row=0, column=12, sticky="w", padx=(8, 0), pady=(0, 4))
+        ttk.Label(self.output_frame, text="Sync").grid(row=0, column=13, sticky="w", padx=(8, 0), pady=(0, 4))
 
         source_name = ""
         try:
@@ -1515,6 +1610,10 @@ class MAFApp(tk.Tk):
             channel_mode = tk.StringVar(value=self.settings.output_channel_mode.get(output.name, DEFAULT_CHANNEL_MODE))
             status = tk.StringVar(value="idle" if output.connected else "offline")
             control = OutputControl(output, enabled, volume, delay_ms, channel_mode, status)
+            control.eq = self.settings.output_eq.get(output.name, FLAT_EQ)
+            control.eq_text = tk.StringVar(value=self._eq_button_text(control.eq))
+            battery = self.battery_levels.get(output.name)
+            control.battery_text = tk.StringVar(value=f"{battery}%" if battery is not None and output.connected else "-")
             if speaker:
                 control.speaker = speaker
                 control.speaker_volume = tk.DoubleVar(value=round(speaker.get(), 4))
@@ -1601,16 +1700,30 @@ class MAFApp(tk.Tk):
             )
             channel_combo.bind("<<ComboboxSelected>>", lambda _event, control=control: self._set_output_channel_mode(control))
             channel_combo.grid(row=row, column=9, sticky="w", padx=(8, 0), pady=7)
+            ttk.Button(
+                self.output_frame,
+                textvariable=control.eq_text,
+                width=5,
+                command=lambda name=output.name: self.open_eq_dialog(name),
+            ).grid(row=row, column=10, sticky="w", padx=(8, 0), pady=7)
+            ttk.Radiobutton(
+                self.output_frame,
+                variable=self.reference_var,
+                value=output.name,
+                state=tk.NORMAL if output.connected else tk.DISABLED,
+            ).grid(row=row, column=11, padx=(8, 0), pady=7)
+            ttk.Label(self.output_frame, textvariable=control.battery_text, width=6).grid(
+                row=row, column=12, sticky="w", padx=(8, 0))
             if output.connected:
                 ttk.Label(self.output_frame, textvariable=status, width=34).grid(
                     row=row,
-                    column=10,
+                    column=13,
                     sticky="w",
                     padx=(8, 0),
                 )
             else:
                 offline_cell = ttk.Frame(self.output_frame)
-                offline_cell.grid(row=row, column=10, sticky="w", padx=(8, 0))
+                offline_cell.grid(row=row, column=13, sticky="w", padx=(8, 0))
                 ttk.Label(offline_cell, textvariable=status, width=12).pack(side=tk.LEFT)
                 ttk.Button(
                     offline_cell,
@@ -1623,7 +1736,50 @@ class MAFApp(tk.Tk):
         self.output_frame.columnconfigure(2, weight=0)
         self.output_frame.columnconfigure(6, weight=0)
         self.output_frame.columnconfigure(9, weight=0)
-        self.output_frame.columnconfigure(10, weight=1)
+        self.output_frame.columnconfigure(10, weight=0)
+        self.output_frame.columnconfigure(13, weight=1)
+        self._ensure_reference()
+
+    def _ensure_reference(self) -> None:
+        # Loudness matching needs a reference speaker; default to the first selected one.
+        selected = [control.item.name for control in self.controls if control.item.connected and control.enabled.get()]
+        if selected and self.reference_var.get() not in selected:
+            self.reference_var.set(selected[0])
+
+    # ---- Equaliser ------------------------------------------------------------------------------
+
+    @staticmethod
+    def _eq_button_text(eq) -> str:
+        return "EQ" if tuple(eq) == FLAT_EQ else "EQ *"
+
+    def open_eq_dialog(self, name: str) -> None:
+        if self.eq_dialog and self.eq_dialog.winfo_exists():
+            self.eq_dialog.destroy()
+        self.eq_dialog = EqDialog(self, name)
+
+    def output_eq(self, name: str) -> tuple[float, float, float]:
+        return self.settings.output_eq.get(name, FLAT_EQ)
+
+    def set_output_eq(self, name: str, eq) -> None:
+        eq = clamp_eq(eq)
+        names = set(self.settings.known_outputs) | {control.item.name for control in self.controls} if self.eq_linked.get() else {name}
+        for target in names:
+            self.settings.set_output_eq(target, eq)
+            for control in self.controls:
+                if control.item.name == target:
+                    control.eq = eq
+                    if control.eq_text is not None:
+                        control.eq_text.set(self._eq_button_text(eq))
+            if isinstance(self.session, NativeFanoutSession) and self.session.is_alive():
+                self.session.set_output_eq(target, eq)
+
+    def set_eq_linked(self, linked: bool, source_name: str) -> None:
+        self.eq_linked.set(linked)
+        self.settings.set_option("eq_linked", bool(linked))
+        if linked:
+            # Linking copies the speaker being edited to all the others.
+            self.set_output_eq(source_name, self.output_eq(source_name))
+            self._log(f"EQ linked: every speaker uses {eq_summary(self.output_eq(source_name))}")
 
     def _open_speaker_volume(self, output: OutputItem) -> SpeakerVolume | None:
         endpoint_id = getattr(output.device, "id", None) if output.connected else None
@@ -1729,6 +1885,7 @@ class MAFApp(tk.Tk):
 
         self._reset_pending = False
         self._restart_scheduled = False
+        self._calibration_busy = False
         self._dragging_reports.clear()
         selected = [control for control in self.controls if control.item.connected and control.enabled.get()]
         blocked = [control.item.name for control in selected if is_maf_endpoint(control.item.name)]
@@ -1821,6 +1978,7 @@ class MAFApp(tk.Tk):
         name = str(event.get("name", ""))
         detail = str(event.get("detail", ""))
         if kind == "start":
+            self._calibration_busy = True
             self._calibration_mode = str(event.get("mode", ""))
             self._calibration_levels = {}
             self._set_calibration_buttons(False)
@@ -1872,6 +2030,7 @@ class MAFApp(tk.Tk):
                     break
             self._calibration_report.append(f"{name}: delay set to {event.get('ms', 0):.1f} ms")
         elif kind in ("done", "fail"):
+            self._calibration_busy = False
             code = str(event.get("code", ""))
             self._log(f"Calibration {kind}: {code} {detail}")
             if self._calibration_mode == "levels":
@@ -1921,6 +2080,7 @@ class MAFApp(tk.Tk):
                 levels,
                 {name: speaker.get_db() for name, speaker in speakers.items()},
                 {name: (speaker.min_db, speaker.max_db) for name, speaker in speakers.items()},
+                reference=self.reference_var.get(),
             )
             start_volume = {name: speaker.get() for name, speaker in speakers.items()}
         except Exception as exc:
@@ -1932,6 +2092,7 @@ class MAFApp(tk.Tk):
         self._loudness = matcher
         self._loudness_start_volume = start_volume
         self._loudness_result = (show, detail)
+        self._calibration_report.append(f"Loudness reference: {matcher.reference} (its volume stays as it is).")
         self._log(f"Matching loudness to {matcher.reference}: " + ", ".join(
             f"{name} {matcher.gap(name):+.1f} dB" for name in levels if name != matcher.reference))
         self._apply_loudness_plan()
@@ -1995,8 +2156,8 @@ class MAFApp(tk.Tk):
                 self._calibration_report.append(f"Loudness matched (within {gap:.1f} dB).")
             else:
                 self._calibration_report.append(
-                    f"Loudness: still {gap:.1f} dB apart; the speakers' volume steps may be too coarse, "
-                    "or the quieter one is too far away.")
+                    f"Loudness: still {gap:.1f} dB apart; a speaker may already be at full volume, "
+                    "or its volume steps are too coarse.")
             self._log(self._calibration_report[-1])
         show, detail = self._loudness_result
         self._show_calibration_result(show, APP_NAME, detail)
@@ -2070,6 +2231,14 @@ class MAFApp(tk.Tk):
                     self._handle_calibration_event(event[1])
                 elif event[0] == "driver_status" and len(event) >= 2:
                     self._on_driver_status(event[1])
+                elif event[0] == "show_main":
+                    self.show_main_window()
+                elif event[0] == "tray" and len(event) >= 2:
+                    self._on_tray(str(event[1]))
+                elif event[0] == "hotkey" and len(event) >= 2:
+                    self._on_hotkey(int(event[1]))
+                elif event[0] == "battery" and len(event) >= 2:
+                    self._on_battery(event[1])
                 elif event[0] == "driver_install_done" and len(event) >= 3:
                     self._on_driver_install_done(int(event[1]), str(event[2]))
                 elif event[0] == "device_status" and len(event) >= 3:
@@ -2207,6 +2376,166 @@ class MAFApp(tk.Tk):
         self.check_driver()
         self.after(1500, self.refresh_devices)
 
+    # ---- Start/stop by the user -----------------------------------------------------------------
+
+    def user_start(self) -> None:
+        self._user_stopped = False
+        self.start()
+
+    def user_stop(self) -> None:
+        # Auto reconnect leaves MAF alone until the user starts it again.
+        self._user_stopped = True
+        self.stop()
+
+    # ---- Settings ---------------------------------------------------------------------------------
+
+    def open_settings_dialog(self) -> None:
+        if self.settings_dialog and self.settings_dialog.winfo_exists():
+            self.settings_dialog.lift()
+            return
+        self.settings_dialog = SettingsDialog(self)
+
+    def set_auto_reconnect(self, enabled: bool) -> None:
+        self.auto_reconnect.set(enabled)
+        self.settings.set_option("auto_reconnect", bool(enabled))
+        self._log(f"Auto reconnect {'on' if enabled else 'off'}")
+
+    def set_hotkeys_enabled(self, enabled: bool) -> list[str]:
+        self.hotkeys_enabled.set(enabled)
+        self.settings.set_option("hotkeys_enabled", bool(enabled))
+        return self._apply_hotkeys()
+
+    # ---- Tray, hotkeys, second launches ----------------------------------------------------------
+
+    def start_integrations(self, start_minimised: bool = False) -> None:
+        """Tray icon and hotkeys; separate from __init__ so tests can build the window without them."""
+        self.tray = maf_system.TrayIcon(
+            {
+                "open": lambda: self.status_queue.put(("show_main",)),
+                "toggle": lambda: self.status_queue.put(("tray", "toggle")),
+                "resync": lambda: self.status_queue.put(("tray", "resync")),
+                "quit": lambda: self.status_queue.put(("tray", "quit")),
+            },
+            self.is_running,
+        )
+        if not self.tray.start():
+            self.tray = None
+            self._log("Tray icon unavailable")
+        self._apply_hotkeys()
+        if start_minimised:
+            self.after(300, self.iconify)
+
+    def _apply_hotkeys(self) -> list[str]:
+        if self.hotkeys:
+            self.hotkeys.stop()
+            self.hotkeys = None
+        if not self.hotkeys_enabled.get():
+            return []
+        self.hotkeys = maf_system.GlobalHotkeys(lambda hotkey_id: self.status_queue.put(("hotkey", hotkey_id)))
+        failed = self.hotkeys.start()
+        if failed:
+            self._log("Shortcuts taken by another app: " + ", ".join(failed))
+        return failed
+
+    def _on_hotkey(self, hotkey_id: int) -> None:
+        if hotkey_id == 1:
+            self.toggle_running()
+        elif hotkey_id == 2:
+            self.resync()
+        elif hotkey_id == 3:
+            if self.state() == "normal" and self.focus_displayof() is not None:
+                self.iconify()
+            else:
+                self.show_main_window()
+
+    def _on_tray(self, action: str) -> None:
+        if action == "toggle":
+            self.toggle_running()
+        elif action == "resync":
+            self.resync()
+        elif action == "quit":
+            self._on_close()
+
+    # ---- Auto reconnect ----------------------------------------------------------------------------
+
+    def _poll_auto_reconnect(self) -> None:
+        try:
+            if self.auto_reconnect.get() and not self._user_stopped and not self._reset_pending \
+                    and not self._calibration_busy and self._loudness is None and not self._driver_installing:
+                self._auto_reconnect_step()
+        except Exception as exc:
+            self._log(f"Auto reconnect: {exc}")
+        finally:
+            self.after(AUTO_RECONNECT_POLL_MS, self._poll_auto_reconnect)
+
+    def _auto_reconnect_step(self) -> None:
+        connected = {
+            device_name(device)
+            for device in sc.all_speakers()
+            if not is_maf_endpoint(device_name(device)) and not is_virtual_endpoint(device_name(device))
+        }
+        if self._last_connected_names is not None and connected != self._last_connected_names:
+            arrived = sorted(connected - self._last_connected_names)
+            if arrived:
+                self._log("Connected: " + ", ".join(arrived))
+            self.refresh_devices()
+        self._last_connected_names = connected
+        wanted = [control for control in self.controls if control.item.connected and control.enabled.get()]
+        if not wanted or self.source_combo.current() < 0:
+            return
+        if not self.is_running():
+            # Back off so a start that keeps failing (no MAF source, engine error) does not loop.
+            if self.session is None and time.monotonic() - self._last_auto_start >= AUTO_START_BACKOFF_SECONDS:
+                self._last_auto_start = time.monotonic()
+                self._log("Auto reconnect: starting with " + ", ".join(control.item.name for control in wanted))
+                self.start()
+            return
+        if isinstance(self.session, NativeFanoutSession):
+            playing = {control.item.name for control in self.session.controls}
+            missing = [control.item.name for control in wanted if control.item.name not in playing]
+            if missing:
+                self.reset(reason="adding " + ", ".join(missing))
+
+    # ---- Battery ------------------------------------------------------------------------------------
+
+    def _poll_battery(self) -> None:
+        try:
+            if not self._battery_busy:
+                ids = {
+                    str(getattr(output.device, "id", "")).lower(): output.name
+                    for output in self.outputs
+                    if output.connected and getattr(output.device, "id", None)
+                }
+                if ids:
+                    self._battery_busy = True
+
+                    def worker() -> None:
+                        levels = maf_system.query_battery_levels(list(ids))
+                        self.status_queue.put(("battery", {ids[key]: value for key, value in levels.items() if key in ids}))
+
+                    threading.Thread(target=worker, name="MAFBattery", daemon=True).start()
+        finally:
+            self.after(BATTERY_POLL_MS, self._poll_battery)
+
+    def _on_battery(self, levels: dict[str, int]) -> None:
+        self._battery_busy = False
+        self.battery_levels = dict(levels)
+        selected = {control.item.name for control in self.controls if control.enabled.get()}
+        for control in self.controls:
+            if control.battery_text is None:
+                continue
+            value = levels.get(control.item.name)
+            control.battery_text.set(f"{value}%" if value is not None and control.item.connected else "-")
+        for name, value in levels.items():
+            if value <= LOW_BATTERY_PERCENT and name in selected and name not in self._low_battery_warned:
+                self._low_battery_warned.add(name)
+                message = f"{name} battery is at {value}%."
+                self._log(message)
+                if self.tray:
+                    self.tray.notify(message, "MAF: low battery")
+            elif value >= LOW_BATTERY_PERCENT + 5:
+                self._low_battery_warned.discard(name)
+
     def _on_main_unmap(self, event: tk.Event) -> None:
         if event.widget is self:
             # The state reads "iconic" only once the minimise has finished.
@@ -2237,15 +2566,21 @@ class MAFApp(tk.Tk):
 
     def toggle_running(self) -> None:
         if self.is_running():
-            self.stop()
+            self.user_stop()
             return
-        self.start()
+        self.user_start()
         if not self.is_running():
             # start() refused (no outputs, bad source...): its message needs the window.
             self.show_main_window()
 
     def _on_close(self) -> None:
         self.stop()
+        if self.hotkeys:
+            self.hotkeys.stop()
+            self.hotkeys = None
+        if self.tray:
+            self.tray.stop()
+            self.tray = None
         if self.mini_widget and self.mini_widget.winfo_exists():
             self.mini_widget.destroy()
         self.destroy()
@@ -2480,7 +2815,9 @@ class MiniWidget(tk.Toplevel):
         lines = [f"MAF  {self.app.status_var.get()}" if running else "MAF  stopped"]
         for control in self._active_controls():
             state = control.status.get() if running else "idle"
-            lines.append(f"{compact_text(control.item.name, 34)}:  {state}")
+            battery = self.app.battery_levels.get(control.item.name)
+            battery_text = f"   battery {battery}%" if battery is not None else ""
+            lines.append(f"{compact_text(control.item.name, 34)}:  {state}{battery_text}")
         lines.append("Wheel: volume   Drag: move   Right-click: more")
         return "\n".join(lines)
 
@@ -2523,6 +2860,108 @@ class MiniWidget(tk.Toplevel):
             self._tooltip.destroy()
         self._tooltip = None
         self._tooltip_label = None
+
+
+class EqDialog(tk.Toplevel):
+    """Low / Mid / High sliders for one speaker, applied live."""
+
+    def __init__(self, app: MAFApp, name: str) -> None:
+        super().__init__(app)
+        self.app = app
+        self.name = name
+        self.title(f"EQ - {compact_text(name, 40)}")
+        self.resizable(False, False)
+        self.transient(app)
+        body = ttk.Frame(self, padding=14)
+        body.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(body, text=name, font=font.nametofont("TkHeadingFont")).grid(row=0, column=0, columnspan=3, sticky="w")
+        ttk.Label(
+            body,
+            text="Boosting a band lowers this speaker's level by the same amount first, so it never distorts.",
+            wraplength=360,
+            foreground="#666",
+        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(2, 10))
+        self.values = [tk.DoubleVar(value=value) for value in app.output_eq(name)]
+        self.labels = [tk.StringVar() for _ in EQ_BANDS]
+        for index, ((band, frequency), variable) in enumerate(zip(EQ_BANDS, self.values)):
+            ttk.Label(body, text=f"{band}  ({frequency})", width=14).grid(row=2 + index, column=0, sticky="w", pady=4)
+            ttk.Scale(body, from_=-EQ_MAX_DB, to=EQ_MAX_DB, variable=variable, orient=tk.HORIZONTAL, length=240,
+                      command=lambda _value: self._changed()).grid(row=2 + index, column=1, padx=8)
+            ttk.Label(body, textvariable=self.labels[index], width=8).grid(row=2 + index, column=2, sticky="w")
+        self.linked = tk.BooleanVar(value=app.eq_linked.get())
+        ttk.Checkbutton(body, text="Same EQ for all speakers", variable=self.linked,
+                        command=lambda: app.set_eq_linked(self.linked.get(), self.name)).grid(
+            row=5, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        buttons = ttk.Frame(body)
+        buttons.grid(row=6, column=0, columnspan=3, sticky="e", pady=(12, 0))
+        ttk.Button(buttons, text="Flat", command=self._flat).pack(side=tk.LEFT)
+        ttk.Button(buttons, text="Close", command=self.destroy).pack(side=tk.LEFT, padx=(8, 0))
+        self._show_labels()
+        self.bind("<Escape>", lambda _event: self.destroy())
+
+    def _current(self) -> tuple[float, float, float]:
+        return clamp_eq(variable.get() for variable in self.values)
+
+    def _show_labels(self) -> None:
+        for label, value in zip(self.labels, self._current()):
+            label.set(f"{value:+.1f} dB")
+
+    def _changed(self) -> None:
+        eq = self._current()
+        self._show_labels()
+        if eq != self.app.output_eq(self.name):
+            self.app.set_output_eq(self.name, eq)
+
+    def _flat(self) -> None:
+        for variable in self.values:
+            variable.set(0.0)
+        self._changed()
+
+
+class SettingsDialog(tk.Toplevel):
+    def __init__(self, app: MAFApp) -> None:
+        super().__init__(app)
+        self.app = app
+        self.title("MAF settings")
+        self.resizable(False, False)
+        self.transient(app)
+        body = ttk.Frame(self, padding=14)
+        body.pack(fill=tk.BOTH, expand=True)
+        hint = {"wraplength": 420, "foreground": "#666"}
+
+        self.startup = tk.BooleanVar(value=maf_system.is_startup_enabled())
+        ttk.Checkbutton(body, text="Start with Windows", variable=self.startup, command=self._toggle_startup).pack(anchor="w")
+        ttk.Label(body, text="MAF opens minimised when you sign in.", **hint).pack(anchor="w", padx=(22, 0), pady=(0, 10))
+
+        ttk.Checkbutton(body, text="Auto reconnect", variable=app.auto_reconnect,
+                        command=lambda: app.set_auto_reconnect(app.auto_reconnect.get())).pack(anchor="w")
+        ttk.Label(
+            body,
+            text="Starts playing by itself when your ticked speakers are connected, and adds a speaker back "
+                 "when it reconnects. Pressing Stop pauses this until you press Start again.",
+            **hint,
+        ).pack(anchor="w", padx=(22, 0), pady=(0, 10))
+
+        ttk.Checkbutton(body, text="Keyboard shortcuts", variable=app.hotkeys_enabled, command=self._toggle_hotkeys).pack(anchor="w")
+        shortcuts = "\n".join(f"{keys}   {action}" for keys, _vk, action in maf_system.HOTKEYS.values())
+        ttk.Label(body, text=shortcuts, **hint).pack(anchor="w", padx=(22, 0))
+        self.hotkey_note = tk.StringVar()
+        ttk.Label(body, textvariable=self.hotkey_note, wraplength=420, foreground="#b3261e").pack(anchor="w", padx=(22, 0), pady=(0, 10))
+
+        ttk.Button(body, text="Close", command=self.destroy).pack(anchor="e", pady=(6, 0))
+        self.bind("<Escape>", lambda _event: self.destroy())
+
+    def _toggle_startup(self) -> None:
+        try:
+            maf_system.set_startup_enabled(self.startup.get())
+            self.app._log(f"Start with Windows {'on' if self.startup.get() else 'off'}")
+        except OSError as exc:
+            self.startup.set(maf_system.is_startup_enabled())
+            messagebox.showerror(APP_NAME, f"Could not change the Windows startup setting: {exc}", parent=self)
+
+    def _toggle_hotkeys(self) -> None:
+        failed = self.app.set_hotkeys_enabled(self.app.hotkeys_enabled.get())
+        self.hotkey_note.set(("Taken by another app: " + ", ".join(failed)) if failed else "")
 
 
 class DriverDialog(tk.Toplevel):
@@ -2628,7 +3067,15 @@ class DriverDialog(tk.Toplevel):
 
 
 def main() -> None:
+    instance = maf_system.SingleInstance()
+    if not instance.acquire():
+        # MAF is already running: bring its window forward instead of opening a second one.
+        instance.show_existing()
+        return
+    maf_system.refresh_startup_path()
     app = MAFApp()
+    instance.listen(lambda: app.status_queue.put(("show_main",)))
+    app.start_integrations(start_minimised=maf_system.started_by_windows())
     app.mainloop()
 
 

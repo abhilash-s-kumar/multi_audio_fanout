@@ -3,3 +3,5 @@ numpy
 pycaw
 psutil
 soundcard
+pystray
+pillow

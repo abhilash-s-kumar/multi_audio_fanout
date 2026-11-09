@@ -393,21 +393,28 @@ std::wstring channel_mode_name(ChannelMode mode) {
 void print_usage() {
     log_line(
         L"maf_native_engine --list\n"
-        L"maf_native_engine --source <name-or-id> --out <name-or-id>[|stereo|left|right[|gain[|delay_ms]]] ...\n"
+        L"maf_native_engine --source <name-or-id> --out <name-or-id>[|stereo|left|right[|gain[|delay_ms[|low,mid,high]]]] ...\n"
         L"                  [--master <gain>] [--latency-ms <ms>] [--no-sync] [--exit-on-stdin-eof] [--duration <seconds>]\n\n"
         L"Example:\n"
         L"  maf_native_engine --source \"MAF Virtual Audio Output\" --out \"Motion Boom|left|1.0|0\" --out \"X600|right|1.0|35\"\n\n"
         L"                  [--mic <name-or-id>] [--calibrate]\n\n"
-        L"stdin commands: master <g> | gain <i> <g> | mode <i> <stereo|left|right> | delay <i> <ms> |\n"
+        L"stdin commands: master <g> | gain <i> <g> | mode <i> <stereo|left|right> | delay <i> <ms> | eq <i> <low> <mid> <high> |\n"
         L"                latency <ms> | sync <0|1> | resync | calibrate | miccheck | levels | quit"
     );
 }
+
+struct EqSettings {
+    float low_db = 0.0f;
+    float mid_db = 0.0f;
+    float high_db = 0.0f;
+};
 
 struct OutputSpec {
     std::wstring selector;
     ChannelMode channel_mode = ChannelMode::Stereo;
     float gain = 1.0f;
     double delay_ms = 0.0;
+    EqSettings eq;
 };
 
 std::vector<std::wstring> split(const std::wstring& value, wchar_t separator) {
@@ -424,7 +431,7 @@ std::vector<std::wstring> split(const std::wstring& value, wchar_t separator) {
     return parts;
 }
 
-// New form: "selector|mode|gain|delay_ms". The old "selector:mode:gain" form is still accepted
+// New form: "selector|mode|gain|delay_ms|low_db,mid_db,high_db". The old "selector:mode:gain" form is still accepted
 // when there is no '|', but names containing ':' only work with the new form.
 OutputSpec parse_output_spec(const std::wstring& spec) {
     OutputSpec output;
@@ -439,6 +446,12 @@ OutputSpec parse_output_spec(const std::wstring& spec) {
         }
         if (parts.size() > 3) {
             output.delay_ms = std::stod(parts[3]);
+        }
+        if (parts.size() > 4) {
+            const auto bands = split(parts[4], L',');
+            if (bands.size() == 3) {
+                output.eq = { std::stof(bands[0]), std::stof(bands[1]), std::stof(bands[2]) };
+            }
         }
     } catch (...) {
     }
@@ -605,6 +618,115 @@ const wchar_t* output_state_name(OutputState state) {
     }
 }
 
+// ---- Three-band equaliser ------------------------------------------------------------------
+//
+// Low shelf, mid peak and high shelf (RBJ cookbook biquads), per output and channel. When any
+// band boosts, the input is lowered by the largest boost first so the output cannot clip.
+
+constexpr double kEqLowHz = 120.0;
+constexpr double kEqMidHz = 1000.0;
+constexpr double kEqMidQ = 0.7;
+constexpr double kEqHighHz = 6000.0;
+constexpr double kEqShelfQ = 0.7071;
+constexpr float kEqMaxDb = 12.0f;
+
+struct Biquad {
+    double b0 = 1.0, b1 = 0.0, b2 = 0.0, a1 = 0.0, a2 = 0.0;
+    double z1[2] = { 0.0, 0.0 };
+    double z2[2] = { 0.0, 0.0 };
+
+    float process(float input, int channel) {
+        const double x = input;
+        const double y = (b0 * x) + z1[channel];
+        z1[channel] = (b1 * x) - (a1 * y) + z2[channel];
+        z2[channel] = (b2 * x) - (a2 * y);
+        return static_cast<float>(y);
+    }
+
+    // kind: 0 low shelf, 1 peak, 2 high shelf.
+    void design(int kind, double rate, double hz, double q, double gain_db) {
+        const double a = std::pow(10.0, gain_db / 40.0);
+        const double w = 2.0 * 3.14159265358979323846 * std::min(hz, rate * 0.45) / rate;
+        const double cosw = std::cos(w);
+        const double alpha = std::sin(w) / (2.0 * q);
+        double n0, n1, n2, d0, d1, d2;
+        if (kind == 1) {
+            n0 = 1.0 + (alpha * a);
+            n1 = -2.0 * cosw;
+            n2 = 1.0 - (alpha * a);
+            d0 = 1.0 + (alpha / a);
+            d1 = -2.0 * cosw;
+            d2 = 1.0 - (alpha / a);
+        } else {
+            const double root = 2.0 * std::sqrt(a) * alpha;
+            const double sign = kind == 0 ? 1.0 : -1.0;
+            n0 = a * ((a + 1.0) - (sign * (a - 1.0) * cosw) + root);
+            n1 = sign * 2.0 * a * ((a - 1.0) - (sign * (a + 1.0) * cosw));
+            n2 = a * ((a + 1.0) - (sign * (a - 1.0) * cosw) - root);
+            d0 = (a + 1.0) + (sign * (a - 1.0) * cosw) + root;
+            d1 = -sign * 2.0 * ((a - 1.0) + (sign * (a + 1.0) * cosw));
+            d2 = (a + 1.0) + (sign * (a - 1.0) * cosw) - root;
+        }
+        b0 = n0 / d0;
+        b1 = n1 / d0;
+        b2 = n2 / d0;
+        a1 = d1 / d0;
+        a2 = d2 / d0;
+    }
+};
+
+class ThreeBandEq {
+public:
+    // Any thread.
+    void set(const EqSettings& settings) {
+        low_.store(std::clamp(settings.low_db, -kEqMaxDb, kEqMaxDb));
+        mid_.store(std::clamp(settings.mid_db, -kEqMaxDb, kEqMaxDb));
+        high_.store(std::clamp(settings.high_db, -kEqMaxDb, kEqMaxDb));
+        version_.fetch_add(1);
+    }
+
+    // Audio thread: picks up new settings or a new device rate before processing.
+    void prepare(double rate) {
+        const unsigned version = version_.load();
+        if (version == applied_version_ && rate == applied_rate_) {
+            return;
+        }
+        applied_version_ = version;
+        applied_rate_ = rate;
+        const double low = low_.load();
+        const double mid = mid_.load();
+        const double high = high_.load();
+        active_ = low != 0.0 || mid != 0.0 || high != 0.0;
+        bands_[0].design(0, rate, kEqLowHz, kEqShelfQ, low);
+        bands_[1].design(1, rate, kEqMidHz, kEqMidQ, mid);
+        bands_[2].design(2, rate, kEqHighHz, kEqShelfQ, high);
+        headroom_ = static_cast<float>(std::pow(10.0, -std::max({ 0.0, low, mid, high }) / 20.0));
+    }
+
+    void process(float& left, float& right) {
+        if (!active_) {
+            return;
+        }
+        left *= headroom_;
+        right *= headroom_;
+        for (auto& band : bands_) {
+            left = band.process(left, 0);
+            right = band.process(right, 1);
+        }
+    }
+
+private:
+    std::atomic<float> low_ = 0.0f;
+    std::atomic<float> mid_ = 0.0f;
+    std::atomic<float> high_ = 0.0f;
+    std::atomic<unsigned> version_ = 1;
+    unsigned applied_version_ = 0;
+    double applied_rate_ = 0.0;
+    bool active_ = false;
+    float headroom_ = 1.0f;
+    Biquad bands_[3];
+};
+
 // One render endpoint with its own thread. The capture thread pushes source frames into the
 // ring; the render thread feeds the device on the device's clock and trims the playback rate
 // so that ring + device buffer stays at the shared target latency plus this output's offset.
@@ -619,6 +741,7 @@ public:
         gain_.store(std::max(0.0f, spec_.gain));
         channel_mode_.store(spec_.channel_mode);
         raw_delay_ms_.store(spec_.delay_ms);
+        eq_.set(spec_.eq);
     }
 
     void start() { thread_ = std::thread(&Output::thread_main, this); }
@@ -639,6 +762,7 @@ public:
 
     void set_gain(float gain) { gain_.store(std::max(0.0f, gain)); }
     void set_channel_mode(ChannelMode mode) { channel_mode_.store(mode); }
+    void set_eq(const EqSettings& settings) { eq_.set(settings); }
     void set_raw_delay_ms(double delay_ms) { raw_delay_ms_.store(delay_ms); }
     double raw_delay_ms() const { return raw_delay_ms_.load(); }
     void set_delay_offset_ms(double offset_ms) { offset_ms_.store(std::clamp(offset_ms, 0.0, kMaxDelayOffsetMs)); }
@@ -1134,6 +1258,7 @@ private:
         // Calibration sweeps play at their own fixed level, independent of the volume sliders.
         const float gain = g_calibration_active.load() ? 1.0f : gain_.load() * g_master_gain.load();
         float peak = 0.0f;
+        eq_.prepare(static_cast<double>(stream_rate_));
         for (UINT32 i = 0; i < frames; ++i) {
             float left = 0.0f;
             float right = 0.0f;
@@ -1143,6 +1268,7 @@ private:
             } else if (mode == ChannelMode::Right) {
                 left = right;
             }
+            eq_.process(left, right);
             float frame_gain = gain;
             if (fade_remaining_ > 0) {
                 frame_gain *= 1.0f - (static_cast<float>(fade_remaining_) / static_cast<float>(fade_total_));
@@ -1235,6 +1361,7 @@ private:
     std::atomic<float> gain_ = 1.0f;
     std::atomic<float> peak_ = 0.0f;
     std::atomic<ChannelMode> channel_mode_ = ChannelMode::Stereo;
+    ThreeBandEq eq_;
     std::atomic<double> raw_delay_ms_ = 0.0;
     std::atomic<double> offset_ms_ = 0.0;
     std::atomic<bool> resync_requested_ = false;
@@ -2539,6 +2666,38 @@ int run_selftest() {
     const MicVerdict frozen = mic.check(0, seconds, true);
     expect(!frozen.ok && frozen.code == L"MIC_STUCK", L"frozen mic reported as " + frozen.code);
 
+    // Equaliser: the gain of a steady sine through it, in dB.
+    auto eq_gain_db = [](const EqSettings& settings, double hz) {
+        ThreeBandEq eq;
+        eq.set(settings);
+        eq.prepare(48000.0);
+        double in_power = 0.0;
+        double out_power = 0.0;
+        for (int i = 0; i < 96000; ++i) {
+            float left = static_cast<float>(0.5 * std::sin(2.0 * kPi * hz * i / 48000.0));
+            float right = left;
+            const float input = left;
+            eq.process(left, right);
+            if (i >= 48000) { // after the filters settle
+                in_power += static_cast<double>(input) * input;
+                out_power += static_cast<double>(left) * left;
+            }
+        }
+        return 10.0 * std::log10(out_power / in_power);
+    };
+    const EqSettings flat;
+    expect(std::abs(eq_gain_db(flat, 1000.0)) < 0.01, L"flat equaliser passes audio unchanged");
+    const EqSettings tilt{ 6.0f, 0.0f, -6.0f }; // +6 dB boost means 6 dB of headroom first.
+    const double low = eq_gain_db(tilt, 40.0);
+    const double mid = eq_gain_db(tilt, 1000.0);
+    const double high = eq_gain_db(tilt, 16000.0);
+    expect(std::abs(low - 0.0) < 1.0 && std::abs(mid + 6.0) < 1.0 && std::abs(high + 12.0) < 1.0,
+        L"equaliser low +6 high -6: 40 Hz " + format_number(low, 1) + L" dB, 1 kHz " + format_number(mid, 1) +
+        L" dB, 16 kHz " + format_number(high, 1) + L" dB (expected 0, -6, -12)");
+    const EqSettings mid_cut{ 0.0f, -6.0f, 0.0f };
+    const double notch = eq_gain_db(mid_cut, 1000.0);
+    expect(std::abs(notch + 6.0) < 0.3, L"equaliser mid -6 at 1 kHz: " + format_number(notch, 2) + L" dB");
+
     log_line(failures == 0 ? L"selftest passed" : L"selftest FAILED: " + std::to_wstring(failures));
     return failures == 0 ? 0 : 5;
 }
@@ -2568,6 +2727,11 @@ void run_control_stdin(OutputList* outputs, bool exit_on_eof) {
             float value = 1.0f;
             if ((stream >> index >> value) && index < outputs->size()) {
                 (*outputs)[index]->set_gain(value);
+            }
+        } else if (command == "eq") {
+            EqSettings settings;
+            if ((stream >> index >> settings.low_db >> settings.mid_db >> settings.high_db) && index < outputs->size()) {
+                (*outputs)[index]->set_eq(settings);
             }
         } else if (command == "mode") {
             std::string value;
