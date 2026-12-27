@@ -52,6 +52,11 @@ MAX_OUTPUT_NAME_WIDTH = 64
 CHANNEL_MODES = ("Stereo", "Left", "Right")
 DEFAULT_CHANNEL_MODE = "Stereo"
 WINDOWS_VOLUME_POLL_MS = 150
+WINDOWS_VOLUME_RECHECK_POLLS = 13  # about every 2 s: reconnect, or follow a new default device
+WHEEL_NOTCH = 120  # one mouse-wheel notch on Windows
+WHEEL_VOLUME_STEP = 0.01
+WHEEL_DELAY_STEP_MS = 1.0
+WHEEL_EQ_STEP_DB = 0.5
 SPEAKER_VOLUME_POLL_MS = 250
 AUTO_RECONNECT_POLL_MS = 4000
 AUTO_START_BACKOFF_SECONDS = 30.0
@@ -506,10 +511,15 @@ class AudioSettings:
 class WindowsMasterVolume:
     def __init__(self) -> None:
         self.endpoint = None
+        self.device_id: str | None = None
         self.refresh()
+
+    def default_changed(self) -> bool:
+        return getattr(AudioUtilities.GetSpeakers(), "id", None) != self.device_id
 
     def refresh(self) -> None:
         devices = AudioUtilities.GetSpeakers()
+        self.device_id = getattr(devices, "id", None)
         if hasattr(devices, "EndpointVolume"):
             self.endpoint = devices.EndpointVolume
             return
@@ -1138,6 +1148,7 @@ class MAFApp(tk.Tk):
         self._syncing_windows_volume = False
         self._syncing_speaker_volume = False
         self._last_windows_volume: float | None = None
+        self._windows_volume_polls = 0
         self.status_var = tk.StringVar(value="Idle")
         self.status_queue: queue.Queue[object] = queue.Queue()
         self.output_levels: dict[str, float] = {}
@@ -1222,13 +1233,15 @@ class MAFApp(tk.Tk):
             width=3,
             command=lambda: self._nudge(self.master_volume, -VOLUME_STEP, 0.0, 1.5),
         ).pack(side=tk.LEFT, padx=(10, 0))
-        ttk.Scale(
+        master_scale = ttk.Scale(
             volume_row,
             from_=0.0,
             to=1.5,
             variable=self.master_volume,
             orient=tk.HORIZONTAL,
-        ).pack(side=tk.LEFT, padx=6, fill=tk.X, expand=True)
+        )
+        master_scale.pack(side=tk.LEFT, padx=6, fill=tk.X, expand=True)
+        self.bind_wheel(master_scale, self.master_volume, WHEEL_VOLUME_STEP, 0.0, 1.5)
         ttk.Button(
             volume_row,
             text="+",
@@ -1430,7 +1443,17 @@ class MAFApp(tk.Tk):
             self.status_var.set(f"Windows volume unavailable: {exc}")
 
     def _poll_windows_volume(self) -> None:
+        # The link must never stay broken: after a failure (sleep, audio service or driver restart,
+        # the default device changing) it reconnects on the next recheck and follows Windows again.
         try:
+            self._windows_volume_polls += 1
+            if self._windows_volume_polls % WINDOWS_VOLUME_RECHECK_POLLS == 0:
+                if self.windows_volume is None:
+                    self.windows_volume = WindowsMasterVolume()
+                    self._last_windows_volume = None
+                elif self.windows_volume.default_changed():
+                    self.windows_volume.refresh()
+                    self._last_windows_volume = None
             if self.windows_volume is not None and self.follow_windows_volume.get():
                 value = self.windows_volume.get()
                 if self._last_windows_volume is None or abs(value - self._last_windows_volume) > 0.002:
@@ -1439,17 +1462,34 @@ class MAFApp(tk.Tk):
                     self.master_volume.set(value)
                     self._syncing_windows_volume = False
         except Exception:
-            try:
-                if self.windows_volume is not None:
-                    self.windows_volume.refresh()
-            except Exception:
-                self.windows_volume = None
+            self.windows_volume = None
+            self._syncing_windows_volume = False
         finally:
             self.after(WINDOWS_VOLUME_POLL_MS, self._poll_windows_volume)
 
     def _nudge(self, variable: tk.DoubleVar, delta: float, minimum: float, maximum: float) -> None:
         value = min(maximum, max(minimum, variable.get() + delta))
         variable.set(round(value, 4))
+
+    def bind_wheel(self, scale: ttk.Scale, variable: tk.DoubleVar, step: float, minimum: float, maximum: float,
+                   on_change=None) -> None:
+        """Scrolling over a slider moves it one step per notch, snapped to that step."""
+        pending = [0]
+
+        def wheel(event: tk.Event) -> str:
+            if scale.instate(["disabled"]):
+                return "break"
+            pending[0] += event.delta
+            notches = int(pending[0] / WHEEL_NOTCH)  # touchpads send small deltas: add them up
+            if notches:
+                pending[0] -= notches * WHEEL_NOTCH
+                value = round(variable.get() / step + notches) * step
+                variable.set(round(min(maximum, max(minimum, value)), 4))
+                if on_change is not None:
+                    on_change()
+            return "break"
+
+        scale.bind("<MouseWheel>", wheel)
 
     def _volume_label(self, variable: tk.DoubleVar) -> tk.StringVar:
         label = tk.StringVar()
@@ -1641,7 +1681,7 @@ class MAFApp(tk.Tk):
                 command=lambda variable=shown_volume, top=volume_max: self._nudge(variable, -VOLUME_STEP, 0.0, top),
                 state=tk.NORMAL if output.connected else tk.DISABLED,
             ).grid(row=row, column=1, sticky="e", padx=(4, 2), pady=7)
-            ttk.Scale(
+            volume_scale = ttk.Scale(
                 self.output_frame,
                 from_=0.0,
                 to=volume_max,
@@ -1649,7 +1689,9 @@ class MAFApp(tk.Tk):
                 orient=tk.HORIZONTAL,
                 length=145,
                 state=tk.NORMAL if output.connected else tk.DISABLED,
-            ).grid(row=row, column=2, sticky="ew", padx=(4, 4), pady=7)
+            )
+            volume_scale.grid(row=row, column=2, sticky="ew", padx=(4, 4), pady=7)
+            self.bind_wheel(volume_scale, shown_volume, WHEEL_VOLUME_STEP, 0.0, volume_max)
             ttk.Button(
                 self.output_frame,
                 text="+",
@@ -1670,7 +1712,7 @@ class MAFApp(tk.Tk):
                 command=lambda variable=delay_ms: self._nudge(variable, -DELAY_STEP_MS, MIN_DELAY_MS, MAX_DELAY_MS),
                 state=tk.NORMAL if output.connected else tk.DISABLED,
             ).grid(row=row, column=5, sticky="e", padx=(4, 2), pady=7)
-            ttk.Scale(
+            delay_scale = ttk.Scale(
                 self.output_frame,
                 from_=MIN_DELAY_MS,
                 to=MAX_DELAY_MS,
@@ -1678,7 +1720,9 @@ class MAFApp(tk.Tk):
                 orient=tk.HORIZONTAL,
                 length=155,
                 state=tk.NORMAL if output.connected else tk.DISABLED,
-            ).grid(row=row, column=6, sticky="ew", padx=(4, 4), pady=7)
+            )
+            delay_scale.grid(row=row, column=6, sticky="ew", padx=(4, 4), pady=7)
+            self.bind_wheel(delay_scale, delay_ms, WHEEL_DELAY_STEP_MS, MIN_DELAY_MS, MAX_DELAY_MS)
             ttk.Button(
                 self.output_frame,
                 text="+5",
@@ -2885,8 +2929,10 @@ class EqDialog(tk.Toplevel):
         self.labels = [tk.StringVar() for _ in EQ_BANDS]
         for index, ((band, frequency), variable) in enumerate(zip(EQ_BANDS, self.values)):
             ttk.Label(body, text=f"{band}  ({frequency})", width=14).grid(row=2 + index, column=0, sticky="w", pady=4)
-            ttk.Scale(body, from_=-EQ_MAX_DB, to=EQ_MAX_DB, variable=variable, orient=tk.HORIZONTAL, length=240,
-                      command=lambda _value: self._changed()).grid(row=2 + index, column=1, padx=8)
+            scale = ttk.Scale(body, from_=-EQ_MAX_DB, to=EQ_MAX_DB, variable=variable, orient=tk.HORIZONTAL,
+                              length=240, command=lambda _value: self._changed())
+            scale.grid(row=2 + index, column=1, padx=8)
+            app.bind_wheel(scale, variable, WHEEL_EQ_STEP_DB, -EQ_MAX_DB, EQ_MAX_DB, self._changed)
             ttk.Label(body, textvariable=self.labels[index], width=8).grid(row=2 + index, column=2, sticky="w")
         self.linked = tk.BooleanVar(value=app.eq_linked.get())
         ttk.Checkbutton(body, text="Same EQ for all speakers", variable=self.linked,
