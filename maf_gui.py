@@ -57,6 +57,8 @@ WHEEL_NOTCH = 120  # one mouse-wheel notch on Windows
 WHEEL_VOLUME_STEP = 0.01
 WHEEL_DELAY_STEP_MS = 1.0
 WHEEL_EQ_STEP_DB = 0.5
+LINK_SLIP_WINDOW_SECONDS = 60.0
+LINK_SLIP_WARN_COUNT = 3  # slips of one speaker within the window
 SPEAKER_VOLUME_POLL_MS = 250
 AUTO_RECONNECT_POLL_MS = 4000
 AUTO_START_BACKOFF_SECONDS = 30.0
@@ -331,6 +333,7 @@ class AudioSettings:
         self.auto_reconnect = True
         self.hotkeys_enabled = True
         self.known_outputs: set[str] = set()
+        self.output_hardware: dict[str, str] = {}  # name -> Bluetooth address or endpoint id, to follow renames.
         self._load()
 
     def _load(self) -> None:
@@ -376,6 +379,8 @@ class AudioSettings:
                 eq = values.get("eq")
                 if isinstance(eq, list) and len(eq) == 3:
                     self.output_eq[name] = clamp_eq(eq)
+                if isinstance(values.get("hardware"), str):
+                    self.output_hardware[name] = values["hardware"]
         except Exception:
             pass
 
@@ -406,6 +411,7 @@ class AudioSettings:
                             "selected": self.output_selected.get(name, False),
                             "channel_mode": self.output_channel_mode.get(name, DEFAULT_CHANNEL_MODE),
                             "eq": list(self.output_eq.get(name, FLAT_EQ)),
+                            **({"hardware": self.output_hardware[name]} if name in self.output_hardware else {}),
                         }
                         for name in sorted(names)
                     }
@@ -453,9 +459,38 @@ class AudioSettings:
                 self.known_outputs.add(name)
                 self._save()
 
+    def adopt_renamed(self, name: str, hardware: str | None, connected: set[str]) -> list[str]:
+        """Records which speaker `name` is. If the same speaker is remembered under an older name that is not
+        connected now, it was renamed: a new name takes over the old settings, and the old entry goes.
+        Returns the old names."""
+        if not hardware:
+            return []
+        with self._lock:
+            old_names = [
+                other for other, key in self.output_hardware.items()
+                if key == hardware and other != name and other not in connected
+            ]
+            if not old_names and self.output_hardware.get(name) == hardware:
+                return []
+            if old_names and name not in self.known_outputs:
+                source = old_names[0]
+                for values in (self.output_volume, self.output_delay_ms, self.output_selected,
+                               self.output_channel_mode, self.output_eq):
+                    if source in values:
+                        values[name] = values[source]
+            self.known_outputs.add(name)
+            self.output_hardware[name] = hardware
+            for old in old_names:
+                if self.reference_output == old:
+                    self.reference_output = name
+                self.forget_output(old)
+            self._save()
+            return old_names
+
     def forget_output(self, name: str) -> None:
         with self._lock:
             self.known_outputs.discard(name)
+            self.output_hardware.pop(name, None)
             self.output_volume.pop(name, None)
             self.output_delay_ms.pop(name, None)
             self.output_selected.pop(name, None)
@@ -506,6 +541,25 @@ class AudioSettings:
             sync_enabled = self.sync_enabled
             channel_mode = self.output_channel_mode.get(name, DEFAULT_CHANNEL_MODE)
         return max(0.0, gain), int((max(0.0, delay_ms) / 1000.0) * SAMPLE_RATE), sync_enabled, channel_mode
+
+
+class WheelStepper:
+    """Moves a value one step per mouse-wheel notch, snapped to the step. Touchpads send small deltas,
+    so they are added up until they make a notch."""
+
+    def __init__(self, variable: tk.DoubleVar, step: float, minimum: float, maximum: float) -> None:
+        self.variable, self.step, self.minimum, self.maximum = variable, step, minimum, maximum
+        self.pending = 0
+
+    def __call__(self, delta: int) -> bool:
+        self.pending += delta
+        notches = int(self.pending / WHEEL_NOTCH)
+        if not notches:
+            return False
+        self.pending -= notches * WHEEL_NOTCH
+        value = round(self.variable.get() / self.step + notches) * self.step
+        self.variable.set(round(min(self.maximum, max(self.minimum, value)), 4))
+        return True
 
 
 class WindowsMasterVolume:
@@ -986,7 +1040,7 @@ class NativeFanoutSession(threading.Thread):
             text += f" {fields['err']}ms {fields.get('ppm', '0')}ppm"
         extras = [
             f"{label}={fields[key]}"
-            for key, label in (("under", "under"), ("snaps", "snap"))
+            for key, label in (("under", "under"), ("snaps", "snap"), ("catchups", "catch-up"))
             if fields.get(key, "0") != "0"
         ]
         if extras:
@@ -1021,6 +1075,11 @@ class NativeFanoutSession(threading.Thread):
                         self._device_status_text(fields),
                     ))
                 continue
+            if parts[0] == "out" and len(parts) >= 3 and parts[1].isdigit() and parts[2] in ("snap", "catchup"):
+                index = int(parts[1])
+                if index < len(self.controls):
+                    self.status_queue.put(("link_slip", self.controls[index].item.name, text))
+                    continue
             if parts[0] == "cal" and len(parts) >= 2:
                 try:
                     event = json.loads(text[4:])
@@ -1175,6 +1234,8 @@ class MAFApp(tk.Tk):
         self._driver_first_check = True
         self.mini_widget: MiniWidget | None = None
         self.reference_var = tk.StringVar(value=self.settings.reference_output)
+        self._link_slips: deque[tuple[float, str]] = deque()
+        self._last_link_warning = -LINK_SLIP_WINDOW_SECONDS
         self.reference_var.trace_add("write", lambda *_args: self.settings.set_option("reference_output", self.reference_var.get()))
         self.eq_linked = tk.BooleanVar(value=self.settings.eq_linked)
         self.auto_reconnect = tk.BooleanVar(value=self.settings.auto_reconnect)
@@ -1474,19 +1535,11 @@ class MAFApp(tk.Tk):
     def bind_wheel(self, scale: ttk.Scale, variable: tk.DoubleVar, step: float, minimum: float, maximum: float,
                    on_change=None) -> None:
         """Scrolling over a slider moves it one step per notch, snapped to that step."""
-        pending = [0]
+        wheel_step = WheelStepper(variable, step, minimum, maximum)
 
         def wheel(event: tk.Event) -> str:
-            if scale.instate(["disabled"]):
-                return "break"
-            pending[0] += event.delta
-            notches = int(pending[0] / WHEEL_NOTCH)  # touchpads send small deltas: add them up
-            if notches:
-                pending[0] -= notches * WHEEL_NOTCH
-                value = round(variable.get() / step + notches) * step
-                variable.set(round(min(maximum, max(minimum, value)), 4))
-                if on_change is not None:
-                    on_change()
+            if not scale.instate(["disabled"]) and wheel_step(event.delta) and on_change is not None:
+                on_change()
             return "break"
 
         scale.bind("<MouseWheel>", wheel)
@@ -1548,6 +1601,15 @@ class MAFApp(tk.Tk):
             )
         ]
         connected_names = {output.name for output in connected_outputs}
+        for output in connected_outputs:
+            endpoint_id = getattr(output.device, "id", None)
+            hardware = maf_system.endpoint_hardware_key(str(endpoint_id)) if endpoint_id else None
+            renamed_from = self.settings.adopt_renamed(output.name, hardware, connected_names)
+            if renamed_from:
+                if self.reference_var.get() in renamed_from:
+                    self.reference_var.set(output.name)
+                if hasattr(self, "log_text"):
+                    self._log(f"{output.name} is {', '.join(renamed_from)} renamed; kept its settings")
         for name in connected_names:
             self.settings.remember_output(name)
         for name in [name for name in self.settings.known_outputs if is_virtual_endpoint(name)]:
@@ -2271,6 +2333,8 @@ class MAFApp(tk.Tk):
                         self._log(text)
                 elif event[0] == "status_bar" and len(event) >= 2:
                     self.status_var.set(str(event[1]))
+                elif event[0] == "link_slip" and len(event) >= 3:
+                    self._on_link_slip(str(event[1]), str(event[2]))
                 elif event[0] == "calibration" and len(event) >= 2 and isinstance(event[1], dict):
                     self._handle_calibration_event(event[1])
                 elif event[0] == "driver_status" and len(event) >= 2:
@@ -2561,6 +2625,21 @@ class MAFApp(tk.Tk):
         finally:
             self.after(BATTERY_POLL_MS, self._poll_battery)
 
+    def _on_link_slip(self, name: str, text: str) -> None:
+        """A speaker fell behind (caught up smoothly, or skipped). Repeats mean its Bluetooth link is busy."""
+        self._log(text)
+        now = time.monotonic()
+        self._link_slips.append((now, name))
+        while self._link_slips and now - self._link_slips[0][0] > LINK_SLIP_WINDOW_SECONDS:
+            self._link_slips.popleft()
+        count = sum(1 for _when, slipped in self._link_slips if slipped == name)
+        if count >= LINK_SLIP_WARN_COUNT and now - self._last_link_warning > LINK_SLIP_WINDOW_SECONDS:
+            self._last_link_warning = now
+            message = (f"Bluetooth link struggling on {name}: switch off nearby Bluetooth devices or other phones/laptops "
+                       f"it is connected to, or move it closer.")
+            self.status_var.set(message)
+            self._log(message)
+
     def _on_battery(self, levels: dict[str, int]) -> None:
         self._battery_busy = False
         self.battery_levels = dict(levels)
@@ -2676,6 +2755,7 @@ class MiniWidget(tk.Toplevel):
         self._drag_offset: tuple[int, int] | None = None
         self._dragged = False
         self._volume_readout_until = 0.0
+        self._wheel: WheelStepper | None = None
         self._hover_button: str | None = None
         self._tooltip: tk.Toplevel | None = None
         self._tooltip_label: tk.Label | None = None
@@ -2831,8 +2911,9 @@ class MiniWidget(tk.Toplevel):
             self.redraw()
 
     def _on_wheel(self, event: tk.Event) -> None:
-        step = VOLUME_STEP if event.delta > 0 else -VOLUME_STEP
-        self.app._nudge(self.app.master_volume, step, 0.0, 1.5)
+        if self._wheel is None:
+            self._wheel = WheelStepper(self.app.master_volume, WHEEL_VOLUME_STEP, 0.0, 1.5)
+        self._wheel(event.delta)
         self._volume_readout_until = time.monotonic() + self.VOLUME_READOUT_MS / 1000.0
         self.redraw()
 

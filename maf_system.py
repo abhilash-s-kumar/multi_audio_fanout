@@ -11,6 +11,7 @@ import base64
 import ctypes
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -227,6 +228,29 @@ if ($ids.Count) {
 }
 $result | ConvertTo-Json -Compress
 """
+
+
+RENDER_ENDPOINTS_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render"
+ENDPOINT_DEVICE_PROPERTY = "{b3f8fa53-0004-438e-9003-51a46e139bfc},2"  # The audio device behind the endpoint.
+BLUETOOTH_ADDRESS = re.compile(r"&([0-9A-F]{12})_", re.IGNORECASE)
+
+
+def endpoint_hardware_key(endpoint_id: str) -> str | None:
+    """What identifies a speaker even when it is renamed: its Bluetooth address, else the endpoint id.
+
+    endpoint_id is a Windows endpoint id like "{0.0.0.00000000}.{guid}".
+    """
+    guid = endpoint_id.rsplit(".", 1)[-1].lower()
+    if not guid.startswith("{"):
+        return None
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, rf"{RENDER_ENDPOINTS_KEY}\{guid}\Properties") as key:
+            device, _type = winreg.QueryValueEx(key, ENDPOINT_DEVICE_PROPERTY)
+    except OSError:
+        return f"ep:{guid}"
+    device = str(device).upper()
+    match = BLUETOOTH_ADDRESS.search(device) if "BTH" in device else None
+    return f"bt:{match.group(1).lower()}" if match else f"ep:{guid}"
 
 
 def query_battery_levels(endpoint_ids: list[str]) -> dict[str, int]:

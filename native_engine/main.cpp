@@ -51,7 +51,26 @@ constexpr double kFilterSeconds = 1.0;
 constexpr double kControlKp = 0.1;     // 10 ms error -> 1000 ppm.
 constexpr double kControlKi = 0.0025;  // Learns the steady clock offset; critically damped with Kp.
 constexpr double kMaxCorrection = 0.001;
-constexpr double kSnapThresholdMs = 25.0; // Bigger errors are fixed at once instead of slowly.
+// A busy Bluetooth link makes a speaker fall behind in jumps. Up to kSnapThresholdMs is caught up
+// smoothly by playing up to 0.4% faster (or slower) for a few seconds; only bigger errors skip audio,
+// because every skip is an audible drop.
+constexpr double kCatchUpStartMs = 25.0;
+constexpr double kSnapThresholdMs = 80.0;
+constexpr double kMaxCatchUpCorrection = 0.004;
+constexpr double kCatchUpKp = 0.2;       // 5 s time constant once the error is small.
+constexpr double kCatchUpEndMs = 5.0;    // A catch-up runs until the error is this small.
+
+enum class SyncAction { Trim, CatchUp, Snap };
+
+// What the drift controller does with one smoothed latency error.
+SyncAction sync_action(double error_ms, bool catching_up) {
+    const double size = std::abs(error_ms);
+    if (size > kSnapThresholdMs) {
+        return SyncAction::Snap;
+    }
+    const double start = catching_up ? kCatchUpEndMs : kCatchUpStartMs;
+    return size > start ? SyncAction::CatchUp : SyncAction::Trim;
+}
 constexpr double kSettleSeconds = 1.5;
 constexpr double kIdleSeconds = 0.25;
 constexpr double kFadeSeconds = 0.005;
@@ -790,7 +809,7 @@ public:
                    << L" err=" << (error >= 0.0 ? L"+" : L"") << error
                    << L" ppm=" << std::llround(correction_ppm_.load());
         }
-        stream << L" under=" << underruns_.load() << L" snaps=" << snaps_.load()
+        stream << L" under=" << underruns_.load() << L" snaps=" << snaps_.load() << L" catchups=" << catch_ups_.load()
                << L" over=" << overflow_frames_.load() << L" mode=" << (rate_adjust_.load() ? L"rateadjust" : L"resample");
         return stream.str();
     }
@@ -1299,17 +1318,33 @@ private:
         const bool settling = now < settle_until_;
 
         if (g_sync_enabled.load()) {
+            double kp = kControlKp;
+            double max_correction = kMaxCorrection;
             if (!settling) {
                 // The device buffer alone can exceed a low target; skipping audio cannot fix that.
                 const bool nothing_to_skip = error > 0.0 && queued_source_frames() < source_rate_ / 200;
-                if (std::abs(error) * 1000.0 > kSnapThresholdMs && !nothing_to_skip) {
+                const SyncAction action = nothing_to_skip ? SyncAction::Trim : sync_action(error * 1000.0, catching_up_);
+                if (action == SyncAction::Snap) {
                     std::wostringstream message;
                     message << std::fixed << std::setprecision(1) << prefix() << L"snap " << (error * 1000.0) << L"ms";
                     log_line(message.str());
                     shift_latency(-error);
                     ++snaps_;
                     error = 0.0;
+                    catching_up_ = false;
+                } else if (action == SyncAction::CatchUp) {
+                    if (!catching_up_) {
+                        catching_up_ = true;
+                        ++catch_ups_;
+                        std::wostringstream message;
+                        message << std::fixed << std::setprecision(1) << prefix() << L"catchup " << (error * 1000.0) << L"ms";
+                        log_line(message.str());
+                    }
+                    // Faster and stronger than the drift trim; no integral, as the jump is not clock drift.
+                    kp = kCatchUpKp;
+                    max_correction = kMaxCatchUpCorrection;
                 } else {
+                    catching_up_ = false;
                     if (nothing_to_skip && error * 1000.0 > kSnapThresholdMs && !warned_target_too_low_) {
                         warned_target_too_low_ = true;
                         log_line(prefix() + L"target latency is below this device's buffer; raise the latency setting");
@@ -1318,7 +1353,7 @@ private:
                     integral_ = std::clamp(integral_ + (error * dt), -limit, limit);
                 }
             }
-            correction_ = std::clamp((kControlKp * error) + (kControlKi * integral_), -kMaxCorrection, kMaxCorrection);
+            correction_ = std::clamp((kp * error) + (kControlKi * integral_), -max_correction, max_correction);
         } else {
             correction_ = 0.0;
             integral_ = 0.0;
@@ -1346,8 +1381,15 @@ private:
             return;
         }
         last_rate_update_ = now;
-        if (SUCCEEDED(clock_adjust_->SetSampleRate(rate))) {
+        const HRESULT hr = clock_adjust_->SetSampleRate(rate);
+        if (SUCCEEDED(hr)) {
             applied_rate_ = rate;
+        } else if (!warned_rate_refused_) {
+            warned_rate_refused_ = true;
+            std::wostringstream message;
+            message << std::fixed << std::setprecision(1) << prefix() << L"device refused rate " << rate << L" Hz "
+                    << hr_text(hr);
+            log_line(message.str());
         }
     }
 
@@ -1372,6 +1414,7 @@ private:
     std::atomic<double> correction_ppm_ = 0.0;
     std::atomic<UINT64> underruns_ = 0;
     std::atomic<UINT64> snaps_ = 0;
+    std::atomic<UINT64> catch_ups_ = 0;
     std::atomic<UINT64> overflow_frames_ = 0;
     std::atomic<bool> rate_adjust_ = false;
 
@@ -1409,6 +1452,8 @@ private:
     double correction_ = 0.0;
     float applied_rate_ = 48000.0f;
     bool warned_target_too_low_ = false;
+    bool catching_up_ = false;
+    bool warned_rate_refused_ = false;
     std::chrono::steady_clock::time_point settle_until_{};
     std::chrono::steady_clock::time_point last_rate_update_{};
 };
@@ -2589,6 +2634,33 @@ int run_selftest() {
         seed = (seed * 1664525u) + 1013904223u;
         return static_cast<float>(((static_cast<double>(seed) / 4294967295.0) - 0.5) * 2.0 * level);
     };
+
+    expect(sync_action(3.0, false) == SyncAction::Trim && sync_action(-20.0, false) == SyncAction::Trim,
+           L"small errors are trimmed");
+    expect(sync_action(41.9, false) == SyncAction::CatchUp && sync_action(-70.0, false) == SyncAction::CatchUp,
+           L"25-80 ms errors are caught up smoothly, not skipped");
+    expect(sync_action(82.6, false) == SyncAction::Snap && sync_action(-120.0, true) == SyncAction::Snap,
+           L"only bigger errors snap");
+    expect(sync_action(12.0, true) == SyncAction::CatchUp && sync_action(4.0, true) == SyncAction::Trim,
+           L"a catch-up runs until the error is under 5 ms");
+    {
+        // Simulated catch-up from 79 ms: no skip, and back under 5 ms within 30 s.
+        double error = 0.079;
+        bool catching = false;
+        double seconds = 0.0;
+        bool snapped = false;
+        while (seconds < 60.0) {
+            const SyncAction action = sync_action(error * 1000.0, catching);
+            snapped = snapped || action == SyncAction::Snap;
+            catching = action == SyncAction::CatchUp;
+            if (!catching) {
+                break;
+            }
+            error -= std::clamp(kCatchUpKp * error, -kMaxCatchUpCorrection, kMaxCatchUpCorrection) * 0.01;
+            seconds += 0.01;
+        }
+        expect(!snapped && seconds < 30.0, L"79 ms caught up without a skip in " + std::to_wstring(seconds) + L" s");
+    }
 
     const double start = 1000.0;
     const double seconds = 12.0;
